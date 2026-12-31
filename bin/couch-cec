@@ -76,5 +76,5 @@ case "${1:-}" in
   wake)   [ "${2:-}" = "--sync" ] && SYNC=1; wake ;;
   setup)  configure && configured && echo "configured as '$NAME' (logical address $(la), physical address $(pa))" ;;
   status) cec -S ;;
-  *) sed -n '2,8p' "$0"; exit 1 ;;
+  *) sed -n '2,7p' "$0"; exit 1 ;;
 esac
