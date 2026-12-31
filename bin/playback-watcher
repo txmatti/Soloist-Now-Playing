@@ -14,7 +14,7 @@ while true; do
     idle=0
     if [ "$was_playing" -eq 0 ]; then
       was_playing=1
-      "$HOME/.local/bin/couch-wake" &
+      "$HOME/.local/bin/couch-cec" wake &
       if ! pgrep -f '[n]ow-playing' >/dev/null; then
         "$HOME/.local/bin/now-playing-tv" >/dev/null 2>&1 &
       fi
