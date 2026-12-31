@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Opens the now-playing display (and wakes the TV) when Spotify starts playing,
+# closes it after IDLE_LIMIT seconds of not playing.
+PLAYER=${NOWPLAYING_PLAYER:-soloist}
+export NOWPLAYING_PLAYER="$PLAYER"
+IDLE_LIMIT=${IDLE_LIMIT:-60}
+POLL=2
+was_playing=0
+idle=0
+
+while true; do
+  status=$(playerctl -p "$PLAYER" status 2>/dev/null || echo Stopped)
+  if [ "$status" = "Playing" ]; then
+    idle=0
+    if [ "$was_playing" -eq 0 ]; then
+      was_playing=1
+      "$HOME/.local/bin/couch-wake" &
+      if ! pgrep -f '[n]ow-playing' >/dev/null; then
+        "$HOME/.local/bin/now-playing-tv" >/dev/null 2>&1 &
+      fi
+    fi
+  else
+    was_playing=0
+    idle=$((idle + POLL))
+    if [ "$idle" -ge "$IDLE_LIMIT" ]; then
+      pkill -f '[n]ow-playing' || true
+      idle=0
+    fi
+  fi
+  sleep "$POLL"
+done

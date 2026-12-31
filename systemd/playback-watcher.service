@@ -1,0 +1,11 @@
+[Unit]
+Description=Show now-playing display when Spotify playback starts
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/playback-watcher
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Fullscreen now-playing view driven by MPRIS (via playerctl).
+
+Player name: env NOWPLAYING_PLAYER (default: soloist).
+Keys: Esc/Q close, Space play/pause, Left/Right prev/next, Up/Down volume.
+"""
+import os
+import subprocess
+import sys
+import time
+
+from PyQt6.QtCore import QRect, QRectF, Qt, QTimer, QUrl
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QLinearGradient,
+                         QPainter, QPainterPath, QPixmap)
+from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest
+from PyQt6.QtWidgets import QApplication, QWidget
+
+PLAYER = os.environ.get("NOWPLAYING_PLAYER", "soloist")
+SEP = "\x1f"
+FIELDS = ("status", "position", "mpris:length", "title", "artist", "album", "mpris:artUrl")
+FMT = SEP.join("{{%s}}" % f for f in FIELDS)
+
+WRAP = Qt.AlignmentFlag.AlignLeft.value | Qt.TextFlag.TextWordWrap.value
+RIGHT = (Qt.AlignmentFlag.AlignRight.value | Qt.AlignmentFlag.AlignVCenter.value
+         | Qt.TextFlag.TextSingleLine.value)
+LEFT1 = (Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value
+         | Qt.TextFlag.TextSingleLine.value)
+CENTER = Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value
+
+
+def fmt(ms):
+    s = max(0, int(ms // 1000))
+    m, s = divmod(s, 60)
+    hr, m = divmod(m, 60)
+    return f"{hr}:{m:02d}:{s:02d}" if hr else f"{m}:{s:02d}"
+
+
+def to_int(text):
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return 0
+
+
+class NowPlaying(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Now Playing")
+        self.setCursor(Qt.CursorShape.BlankCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.family = QApplication.font().family()
+        self.net = QNetworkAccessManager(self)
+
+        self.present = False
+        self.status = "Stopped"
+        self.title = self.artist = self.album = ""
+        self.duration = 0          # ms
+        self.anchor = None         # (position_ms, wall_clock_ms)
+        self.art = None
+        self.art_url = ""
+        self.bg = None
+
+        self.poll_timer = QTimer(self)
+        self.poll_timer.timeout.connect(self.poll)
+        self.poll_timer.start(500)
+        self.paint_timer = QTimer(self)
+        self.paint_timer.timeout.connect(self.update)
+        self.paint_timer.start(250)
+        self.poll()
+
+    # ---------- MPRIS polling ----------
+    def poll(self):
+        try:
+            out = subprocess.run(["playerctl", "-p", PLAYER, "metadata", "--format", FMT],
+                                 capture_output=True, text=True, timeout=1.5).stdout.rstrip("\n")
+        except Exception:
+            out = ""
+        parts = out.split(SEP)
+        if len(parts) != len(FIELDS):
+            self.present = False
+            self.status = "Stopped"
+            self.title = self.artist = self.album = ""
+            self.duration = 0
+            self.anchor = None
+            return
+        status, pos_us, len_us, title, artist, album, url = parts
+        self.present = True
+        self.status = status
+        self.title, self.artist, self.album = title, artist, album
+        self.duration = to_int(len_us) // 1000
+        self.anchor = (to_int(pos_us) / 1000.0, time.time() * 1000)
+        if url != self.art_url:
+            self.load_art(url)
+
+    def pos_now(self):
+        if self.anchor is None:
+            return 0.0
+        pos, ts = self.anchor
+        if self.status == "Playing":
+            pos += time.time() * 1000 - ts
+        if self.duration:
+            pos = min(pos, self.duration)
+        return max(0.0, pos)
+
+    def pc(self, *args):
+        try:
+            subprocess.Popen(["playerctl", "-p", PLAYER, *args],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    # ---------- artwork ----------
+    def load_art(self, url):
+        self.art_url = url
+        if not url:
+            self.art = None
+            self.rebuild_bg()
+            return
+        if url.startswith("file://"):
+            pm = QPixmap(QUrl(url).toLocalFile())
+            self.art = pm if not pm.isNull() else None
+            self.rebuild_bg()
+            return
+        req = QNetworkRequest(QUrl(url))
+        req.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                         QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+        reply = self.net.get(req)
+        reply.finished.connect(lambda r=reply, u=url: self.art_done(r, u))
+
+    def art_done(self, reply, url):
+        data = reply.readAll()
+        reply.deleteLater()
+        if url != self.art_url:
+            return
+        pm = QPixmap()
+        if pm.loadFromData(data):
+            self.art = pm
+            self.rebuild_bg()
+            self.update()
+
+    def rebuild_bg(self):
+        if self.art is None or self.width() < 2:
+            self.bg = None
+            return
+        ig = Qt.AspectRatioMode.IgnoreAspectRatio
+        sm = Qt.TransformationMode.SmoothTransformation
+        tiny = self.art.scaled(24, 24, ig, sm)
+        mid = tiny.scaled(256, 256, ig, sm)
+        self.bg = mid.scaled(self.size(), ig, sm)
+
+    def resizeEvent(self, _event):
+        self.rebuild_bg()
+
+    # ---------- input ----------
+    def keyPressEvent(self, e):
+        k, K = e.key(), Qt.Key
+        if k in (K.Key_Escape, K.Key_Q):
+            QApplication.quit()
+        elif k in (K.Key_Space, K.Key_MediaTogglePlayPause):
+            self.pc("play-pause")
+        elif k in (K.Key_Right, K.Key_N, K.Key_MediaNext):
+            self.pc("next")
+        elif k in (K.Key_Left, K.Key_P, K.Key_MediaPrevious):
+            self.pc("previous")
+        elif k == K.Key_Up:
+            self.pc("volume", "0.05+")
+        elif k == K.Key_Down:
+            self.pc("volume", "0.05-")
+
+    # ---------- painting ----------
+    def make_font(self, px, bold=False):
+        f = QFont(self.family)
+        f.setPixelSize(max(8, int(px)))
+        f.setBold(bold)
+        return f
+
+    def fit(self, text, px, bold, width, max_lines):
+        px = float(px)
+        floor = px * 0.55
+        while True:
+            f = self.make_font(px, bold)
+            fm = QFontMetrics(f)
+            r = fm.boundingRect(QRect(0, 0, int(width), 100000), WRAP, text)
+            limit = fm.lineSpacing() * max_lines
+            if r.height() <= limit + 2 or px <= floor:
+                return f, min(r.height(), limit)
+            px *= 0.94
+
+    def paint_idle(self, p, w, h):
+        p.setFont(self.make_font(h * 0.06, True))
+        p.setPen(QColor("#ffffff"))
+        p.drawText(QRectF(0, h * 0.36, w, h * 0.12), CENTER, "Nothing playing")
+        p.setFont(self.make_font(h * 0.03))
+        p.setPen(QColor(255, 255, 255, 150))
+        p.drawText(QRectF(0, h * 0.50, w, h * 0.08), CENTER,
+                   "Pick this PC in Spotify Connect to start")
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing
+                         | QPainter.RenderHint.TextAntialiasing
+                         | QPainter.RenderHint.SmoothPixmapTransform)
+        w, h = self.width(), self.height()
+        if self.bg is not None:
+            p.drawPixmap(0, 0, self.bg)
+        else:
+            p.fillRect(self.rect(), QColor("#0e0e10"))
+        p.fillRect(self.rect(), QColor(0, 0, 0, 150))
+        grad = QLinearGradient(0, h * 0.55, 0, h)
+        grad.setColorAt(0.0, QColor(0, 0, 0, 0))
+        grad.setColorAt(1.0, QColor(0, 0, 0, 150))
+        p.fillRect(self.rect(), QBrush(grad))
+
+        if not self.present or not self.title:
+            self.paint_idle(p, w, h)
+            p.end()
+            return
+
+        left = w * 0.08
+
+        # top right: status + clock
+        p.setFont(self.make_font(h * 0.026))
+        p.setPen(QColor(255, 255, 255, 150))
+        label = "PAUSED" if self.status == "Paused" else ""
+        clock = time.strftime("%H:%M")
+        p.drawText(QRectF(w * 0.5, h * 0.04, w * 0.5 - left, h * 0.05), RIGHT,
+                   (label + "    " if label else "") + clock)
+
+        # cover art with soft shadow
+        s = int(min(h * 0.56, w * 0.36))
+        top = h * 0.46 - s / 2
+        art_rect = QRectF(left, top, s, s)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 14))
+        for i in range(8):
+            grow = i * s * 0.006
+            p.drawRoundedRect(art_rect.adjusted(-grow, -grow, grow, grow).translated(0, s * 0.02),
+                              s * 0.03, s * 0.03)
+        path = QPainterPath()
+        path.addRoundedRect(art_rect, s * 0.025, s * 0.025)
+        p.save()
+        p.setClipPath(path)
+        if self.art is not None:
+            p.drawPixmap(art_rect.toRect(), self.art)
+        else:
+            p.fillRect(art_rect, QColor("#2a2a2e"))
+            p.setPen(QColor(255, 255, 255, 80))
+            p.setFont(self.make_font(s * 0.4))
+            p.drawText(art_rect, CENTER, "♪")
+        p.restore()
+
+        # text block, vertically centred against the cover
+        tx = left + s + w * 0.05
+        tw = w - tx - left
+        blocks = []
+        gap = h * 0.018
+        if self.title:
+            f, hh = self.fit(self.title, h * 0.075, True, tw, 2)
+            blocks.append((self.title, f, hh, QColor("#ffffff")))
+        if self.artist:
+            f, hh = self.fit(self.artist, h * 0.042, False, tw, 1)
+            blocks.append((self.artist, f, hh, QColor("#d4d4d8")))
+        if self.album:
+            f, hh = self.fit(self.album, h * 0.032, False, tw, 1)
+            blocks.append((self.album, f, hh, QColor("#9a9aa2")))
+        total = sum(b[2] for b in blocks) + gap * max(0, len(blocks) - 1)
+        y = top + (s - total) / 2
+        for text, f, hh, color in blocks:
+            p.save()
+            p.setClipRect(QRectF(tx, y, tw, hh + 2))
+            p.setFont(f)
+            p.setPen(color)
+            p.drawText(QRectF(tx, y, tw, hh + 2), WRAP, text)
+            p.restore()
+            y += hh + gap
+
+        # progress bar
+        bar_l, bar_r = left, w - left
+        bar_h = max(4.0, h * 0.007)
+        bar_y = h * 0.84
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 60))
+        p.drawRoundedRect(QRectF(bar_l, bar_y, bar_r - bar_l, bar_h), bar_h / 2, bar_h / 2)
+        pos = self.pos_now()
+        if self.duration:
+            frac = max(0.0, min(1.0, pos / self.duration))
+            fill = (bar_r - bar_l) * frac
+            p.setBrush(QColor("#ffffff"))
+            p.drawRoundedRect(QRectF(bar_l, bar_y, fill, bar_h), bar_h / 2, bar_h / 2)
+            r = bar_h * 1.7
+            p.drawEllipse(QRectF(bar_l + fill - r, bar_y + bar_h / 2 - r, 2 * r, 2 * r))
+            p.setFont(self.make_font(h * 0.026))
+            p.setPen(QColor(255, 255, 255, 170))
+            ty = bar_y + bar_h + h * 0.02
+            p.drawText(QRectF(bar_l, ty, w * 0.2, h * 0.04), LEFT1, fmt(pos))
+            p.drawText(QRectF(bar_r - w * 0.2, ty, w * 0.2, h * 0.04), RIGHT, fmt(self.duration))
+        p.end()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("now-playing-tv")
+    app.setDesktopFileName("now-playing-tv")
+    win = NowPlaying()
+    win.showFullScreen()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

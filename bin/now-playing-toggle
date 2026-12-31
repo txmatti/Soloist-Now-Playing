@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Show the fullscreen now-playing view, or close it if it is already open.
+if pgrep -f '[n]ow-playing-tv' >/dev/null; then
+  pkill -f '[n]ow-playing-tv'
+else
+  setsid -f "$HOME/.local/bin/now-playing-tv" >/dev/null 2>&1
+fi

@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# couch-cec: all HDMI-CEC actions for the media PC in one place.
+#   couch-cec follow        keep the adapter configured as "Media PC" and answer the TV's
+#                           source selection (run by couch-cec.service)
+#   couch-cec wake [--sync] wake the TV and switch it to this PC (rate limited)
+#   couch-cec setup         (re)configure the adapter now
+#   couch-cec status        show the CEC topology
+[ -f "$HOME/.config/couch.env" ] && { set -a; . "$HOME/.config/couch.env"; set +a; }
+
+NAME=${CEC_NAME:-Media PC}        # shown in the TV's source menu (max 14 characters)
+COOLDOWN=${COOLDOWN:-15}          # minimum seconds between wake sequences
+DEV=${CEC_DEV:-$(ls /dev/cec* 2>/dev/null | head -n1)}
+
+cec() { cec-ctl -d "$DEV" "$@"; }
+la()  { cec -s -l 2>/dev/null | tr -d '[:space:]'; }
+pa()  { cec -s -x 2>/dev/null | head -n1 | tr -d '[:space:]'; }
+configured() { [ -n "$(la)" ]; }
+
+# (Re)claim a logical address as a playback device and set the OSD name.
+configure() { cec --playback --osd-name "$NAME" >/dev/null 2>&1; }
+
+wake() {
+  [ -n "$DEV" ] || exit 0
+  local stamp="${XDG_RUNTIME_DIR:-/tmp}/couch-cec-wake.stamp" now last
+  now=$(date +%s); last=$(cat "$stamp" 2>/dev/null || echo 0)
+  [ $((now - last)) -lt "$COOLDOWN" ] && exit 0
+  echo "$now" > "$stamp"
+
+  configured || configure                      # only reconfigure if the address was lost
+  cec --to 0 --image-view-on >/dev/null 2>&1   # Image View On must be the first message
+
+  active_source() {
+    local d p
+    for d in 2 3; do
+      sleep "$d"
+      p=$(pa)
+      case "$p" in ""|f.f.f.f) continue ;; esac
+      cec --to 0 --active-source phys-addr="$p" >/dev/null 2>&1
+    done
+  }
+  if [ "${SYNC:-0}" = 1 ]; then
+    active_source
+  else
+    active_source >/dev/null 2>&1 &
+  fi
+  exit 0
+}
+
+follow() {
+  [ -n "$DEV" ] || { echo "couch-cec: no /dev/cec* device" >&2; exit 1; }
+  local fpid="" started
+  trap '[ -n "$fpid" ] && kill "$fpid" 2>/dev/null; exit 0' TERM INT
+  while true; do
+    configure
+    if ! configured; then
+      sleep 10 & wait $!
+      continue
+    fi
+    started=$SECONDS
+    cec-follower -d "$DEV" -n &
+    fpid=$!
+    while kill -0 "$fpid" 2>/dev/null; do
+      sleep 10 & wait $!
+      configured || break                      # address lost (TV power cycle, HDMI replug)
+    done
+    kill "$fpid" 2>/dev/null
+    wait "$fpid" 2>/dev/null
+    fpid=""
+    # Do not spin if the follower dies immediately.
+    if [ $((SECONDS - started)) -lt 5 ]; then sleep 30 & wait $!; else sleep 2 & wait $!; fi
+  done
+}
+
+case "${1:-}" in
+  follow) follow ;;
+  wake)   [ "${2:-}" = "--sync" ] && SYNC=1; wake ;;
+  setup)  configure && configured && echo "configured as '$NAME' (logical address $(la), physical address $(pa))" ;;
+  status) cec -S ;;
+  *) sed -n '2,8p' "$0"; exit 1 ;;
+esac

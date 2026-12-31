@@ -1,0 +1,10 @@
+[Unit]
+Description=HDMI-CEC device "Media PC" (stays configured, answers TV source selection)
+
+[Service]
+ExecStart=%h/.local/bin/couch-cec follow
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
